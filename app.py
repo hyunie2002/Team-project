@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import streamlit as st
 
 from src.contour_service import contour_to_mask, parse_contour_text
 from src.dicom_service import load_dicom_bytes, normalize_for_display
 from src.ai_service import class_mask, predict_segmentation
+from src.firebase_service import is_configured, load_reviews, save_review
 from src.image_processing import (
     apply_processing,
+    dice_score,
     make_otsu_roi,
     mask_area_mm2,
     overlay_mask,
@@ -101,13 +105,16 @@ st.caption("현재 자동 ROI는 영상처리 기반 후보입니다. AI segment
 if contour_file is not None:
     try:
         points = parse_contour_text(contour_file.getvalue())
-        roi_mask = contour_to_mask(points, display_image.shape)
+        reference_mask = contour_to_mask(points, display_image.shape)
+        roi_mask = reference_mask
         roi_source = "업로드한 Sunnybrook 수동 윤곽선"
     except Exception as exc:
         st.error(f"윤곽선을 읽지 못했습니다: {exc}")
+        reference_mask = None
         roi_mask = make_otsu_roi(display_image)
         roi_source = "Otsu 기반 자동 후보"
 else:
+    reference_mask = None
     roi_mask = make_otsu_roi(display_image)
     roi_source = "Otsu 기반 자동 후보"
 
@@ -134,5 +141,63 @@ with stats_col:
     st.metric("ROI 표준편차", f"{stats['std']:.2f}")
     st.metric("ROI 면적", f"{area:.2f} mm²" if area is not None else "PixelSpacing 없음")
 
-st.caption("다음 단계: AI segmentation 모델 연결, Dice 비교, Firebase 검토 기록, JCloud 배포")
+if ai_prediction is not None and reference_mask is not None:
+    ai_mask = class_mask(ai_prediction, ai_class[0])
+    score = dice_score(ai_mask, reference_mask)
+    st.metric("AI와 수동 윤곽선 Dice", f"{score:.3f}")
+    if score >= 0.7:
+        st.success("현재 프레임에서 AI 결과와 수동 윤곽선의 겹침이 양호합니다.")
+    else:
+        st.warning("현재 프레임의 AI 결과와 수동 윤곽선 차이가 큽니다. 모델의 한계 사례로 기록할 수 있습니다.")
+
+st.divider()
+st.subheader("검토 기록")
+case_id = metadata.get("study_uid") or metadata.get("patient_id") or metadata.get("filename", "unknown-case")
+reviewer = st.text_input("검토자 ID", value="student")
+note = st.text_area("검토 메모", placeholder="예: 좌심실 혈액풀 경계가 비교적 잘 검출됨")
+if st.button("검토 기록 저장"):
+    review = {
+        "case_id": str(case_id),
+        "filename": metadata.get("filename", ""),
+        "frame": int(frame_index + 1),
+        "reviewer": reviewer.strip() or "anonymous",
+        "note": note.strip(),
+        "ai_structure": ai_class[1] if ai_prediction is not None else "AI 미실행",
+        "dice": float(score) if ai_prediction is not None and reference_mask is not None else None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    st.session_state.setdefault("local_reviews", []).insert(0, review)
+    if save_review(review):
+        st.success("Firestore에 검토 기록을 저장했습니다.")
+    else:
+        st.info("Firebase 설정 전이라 현재 화면 세션에만 저장했습니다. 배포 전에 Firebase 환경변수를 설정하세요.")
+
+stored_reviews = []
+if is_configured():
+    try:
+        stored_reviews = load_reviews(str(case_id))
+    except Exception as exc:
+        st.warning(f"Firestore 이력을 읽지 못했습니다: {exc}")
+stored_reviews.extend(
+    review for review in st.session_state.get("local_reviews", []) if review.get("case_id") == str(case_id)
+)
+if stored_reviews:
+    st.dataframe(
+        [
+            {
+                "시간": item.get("created_at", ""),
+                "검토자": item.get("reviewer", ""),
+                "프레임": item.get("frame", ""),
+                "Dice": item.get("dice", ""),
+                "메모": item.get("note", ""),
+            }
+            for item in stored_reviews
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+else:
+    st.caption("아직 저장된 검토 기록이 없습니다.")
+
+st.caption("다음 단계: Firebase Authentication 설정과 JCloud 배포")
 
