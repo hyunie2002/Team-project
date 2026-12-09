@@ -1,0 +1,14 @@
+__pycache__/
+.venv/
+.env
+.env.*
+!.env.example
+*.pt
+*.pth
+*.ckpt
+data/*
+!data/.gitkeep
+models/*
+!models/.gitkeep
+results/
+
