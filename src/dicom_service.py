@@ -1,19 +1,29 @@
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 import pydicom
 
 
-def load_dicom(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
-    """Load one DICOM object and return a display-ready pixel array and metadata."""
-    dataset = pydicom.dcmread(str(path))
+def _read_dataset(source: str | Path | bytes | BinaryIO) -> pydicom.dataset.FileDataset:
+    if isinstance(source, (str, Path)):
+        return pydicom.dcmread(str(source))
+    if isinstance(source, bytes):
+        return pydicom.dcmread(BytesIO(source))
+    return pydicom.dcmread(source)
+
+
+def _dataset_to_image(dataset: pydicom.dataset.FileDataset) -> tuple[np.ndarray, dict[str, Any]]:
+    """Convert a DICOM dataset into one 2-D image and safe display metadata."""
     if not hasattr(dataset, "PixelData"):
         raise ValueError("픽셀 데이터가 없는 DICOM 객체입니다.")
 
     pixels = dataset.pixel_array.astype(np.float32)
+    if pixels.ndim == 3:
+        pixels = pixels[0]
     slope = float(getattr(dataset, "RescaleSlope", 1.0))
     intercept = float(getattr(dataset, "RescaleIntercept", 0.0))
     pixels = pixels * slope + intercept
@@ -31,9 +41,21 @@ def load_dicom(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
         "rows": int(getattr(dataset, "Rows", pixels.shape[-2])),
         "columns": int(getattr(dataset, "Columns", pixels.shape[-1])),
         "frames": int(getattr(dataset, "NumberOfFrames", 1)),
+        "instance_number": int(getattr(dataset, "InstanceNumber", 0) or 0),
+        "series_number": int(getattr(dataset, "SeriesNumber", 0) or 0),
         "pixel_spacing": [float(v) for v in getattr(dataset, "PixelSpacing", [])],
     }
     return pixels, metadata
+
+
+def load_dicom(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
+    """Load one DICOM file from disk."""
+    return _dataset_to_image(_read_dataset(path))
+
+
+def load_dicom_bytes(data: bytes) -> tuple[np.ndarray, dict[str, Any]]:
+    """Load one DICOM file received from Streamlit's uploader."""
+    return _dataset_to_image(_read_dataset(data))
 
 
 def normalize_for_display(pixels: np.ndarray) -> np.ndarray:

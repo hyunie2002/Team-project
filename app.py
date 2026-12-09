@@ -1,11 +1,17 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import streamlit as st
 
-from src.dicom_service import load_dicom, normalize_for_display
-from src.image_processing import apply_processing
+from src.contour_service import contour_to_mask, parse_contour_text
+from src.dicom_service import load_dicom_bytes, normalize_for_display
+from src.ai_service import class_mask, predict_segmentation
+from src.image_processing import (
+    apply_processing,
+    make_otsu_roi,
+    mask_area_mm2,
+    overlay_mask,
+    roi_statistics,
+)
 
 
 st.set_page_config(page_title="Sunnybrook Cardiac PACS", layout="wide")
@@ -14,32 +20,68 @@ st.caption("교육용 cine MRI 조회·영상처리·AI segmentation 프로젝�
 
 with st.sidebar:
     st.header("케이스 입력")
-    uploaded = st.file_uploader("DICOM 파일", type=["dcm", "dicom"])
+    uploaded_files = st.file_uploader(
+        "DICOM 파일(여러 프레임 선택 가능)",
+        type=["dcm", "dicom"],
+        accept_multiple_files=True,
+        help="Sunnybrook의 TrainingDataDICOM 폴더에서 같은 케이스의 파일을 여러 개 선택하세요.",
+    )
     processing_method = st.selectbox(
         "영상처리 알고리즘",
         ["원본", "Median Filter", "Gaussian Filter", "CLAHE", "Canny Edge", "Otsu Threshold"],
     )
+    contour_file = st.file_uploader(
+        "수동 윤곽선(선택)",
+        type=["txt"],
+        help="DICOM 파일과 이름이 맞는 Sunnybrook icontour/ocontour txt 파일을 선택하세요.",
+    )
+    run_ai = st.checkbox("AI segmentation 실행", help="처음 실행할 때 공개 모델 약 6.5MB를 다운로드합니다.")
+    ai_class = st.selectbox(
+        "AI 관심 구조",
+        [(1, "좌심실 혈액풀"), (2, "좌심실 심근"), (3, "우심실 혈액풀")],
+        format_func=lambda item: item[1],
+    )
 
-if uploaded is None:
+if not uploaded_files:
     st.info("먼저 Sunnybrook DICOM 파일을 업로드하세요.")
-    st.markdown("현재 준비된 기능: DICOM 로딩, 메타데이터 표시, 기본 영상처리 선택")
+    st.markdown("같은 케이스의 DICOM 파일을 여러 개 올리면 프레임을 선택할 수 있습니다.")
     st.stop()
 
-temp_path = Path(st.session_state.get("uploaded_path", "data/uploaded.dcm"))
-temp_path.parent.mkdir(parents=True, exist_ok=True)
-temp_path.write_bytes(uploaded.getbuffer())
+records: list[dict] = []
+failed_files: list[str] = []
+for uploaded in uploaded_files:
+    try:
+        pixels, metadata = load_dicom_bytes(uploaded.getvalue())
+        metadata["filename"] = uploaded.name
+        records.append({"pixels": pixels, "metadata": metadata})
+    except Exception:
+        failed_files.append(uploaded.name)
 
-try:
-    pixels, metadata = load_dicom(temp_path)
-except Exception as exc:
-    st.error(f"DICOM을 읽지 못했습니다: {exc}")
+if not records:
+    st.error("선택한 파일에서 읽을 수 있는 DICOM 영상을 찾지 못했습니다.")
     st.stop()
+
+if failed_files:
+    st.warning(f"읽지 못한 파일 {len(failed_files)}개: {', '.join(failed_files[:3])}")
+
+records.sort(key=lambda item: (item["metadata"].get("instance_number", 0), item["metadata"]["filename"]))
+if len(records) > 1:
+    frame_index = st.sidebar.slider("cine 프레임", 1, len(records), 1) - 1
+else:
+    frame_index = 0
+
+record = records[frame_index]
+pixels = record["pixels"]
+metadata = record["metadata"]
 
 display_image = normalize_for_display(pixels)
 processed_image = apply_processing(display_image, processing_method)
 
 st.subheader("DICOM 정보")
-st.json(metadata)
+info_left, info_mid, info_right = st.columns(3)
+info_left.metric("선택 프레임", f"{frame_index + 1} / {len(records)}")
+info_mid.metric("해상도", f"{display_image.shape[1]} × {display_image.shape[0]}")
+info_right.metric("Modality", metadata.get("modality") or "-" )
 
 left, right = st.columns(2)
 with left:
@@ -49,5 +91,48 @@ with right:
     st.subheader("처리 결과")
     st.image(processed_image, clamp=True, use_container_width=True)
 
-st.caption("다음 단계: cine 프레임 선택, AI segmentation, ROI 분석, Firebase 연결")
+with st.expander("DICOM 상세 정보"):
+    st.json(metadata)
+
+st.divider()
+st.subheader("ROI 분석")
+st.caption("현재 자동 ROI는 영상처리 기반 후보입니다. AI segmentation 연결 후 모델 결과로 교체합니다.")
+
+if contour_file is not None:
+    try:
+        points = parse_contour_text(contour_file.getvalue())
+        roi_mask = contour_to_mask(points, display_image.shape)
+        roi_source = "업로드한 Sunnybrook 수동 윤곽선"
+    except Exception as exc:
+        st.error(f"윤곽선을 읽지 못했습니다: {exc}")
+        roi_mask = make_otsu_roi(display_image)
+        roi_source = "Otsu 기반 자동 후보"
+else:
+    roi_mask = make_otsu_roi(display_image)
+    roi_source = "Otsu 기반 자동 후보"
+
+ai_prediction = None
+if run_ai:
+    with st.spinner("공개 심장 MRI segmentation 모델로 추론 중입니다..."):
+        try:
+            ai_prediction = predict_segmentation(display_image)
+            roi_mask = class_mask(ai_prediction, ai_class[0])
+            roi_source = f"AI 모델 · {ai_class[1]}"
+        except Exception as exc:
+            st.error(f"AI 추론에 실패했습니다: {exc}")
+            st.info("모델 다운로드와 monai 설치가 필요합니다. 영상처리 ROI는 계속 사용할 수 있습니다.")
+
+overlay = overlay_mask(display_image, roi_mask)
+roi_col, stats_col = st.columns([1.7, 1])
+with roi_col:
+    st.image(overlay, caption=f"ROI 오버레이 · {roi_source}", use_container_width=True)
+with stats_col:
+    stats = roi_statistics(display_image, roi_mask)
+    area = mask_area_mm2(roi_mask, metadata.get("pixel_spacing", []))
+    st.metric("ROI 픽셀 수", f"{int(stats['pixel_count']):,}")
+    st.metric("ROI 평균 밝기", f"{stats['mean']:.2f}")
+    st.metric("ROI 표준편차", f"{stats['std']:.2f}")
+    st.metric("ROI 면적", f"{area:.2f} mm²" if area is not None else "PixelSpacing 없음")
+
+st.caption("다음 단계: AI segmentation 모델 연결, Dice 비교, Firebase 검토 기록, JCloud 배포")
 
