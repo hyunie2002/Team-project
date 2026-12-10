@@ -4,7 +4,11 @@ import json
 import os
 from typing import Any
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ModuleNotFoundError:  # Keep the viewer usable before optional env setup.
+    def load_dotenv() -> bool:
+        return False
 
 
 load_dotenv()
