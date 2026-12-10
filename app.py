@@ -7,6 +7,7 @@ import streamlit as st
 from src.contour_service import contour_to_mask, parse_contour_text
 from src.dicom_service import load_dicom_bytes, normalize_for_display
 from src.ai_service import class_mask, predict_segmentation
+from src.firebase_auth import FirebaseAuthError, is_auth_configured, sign_in, sign_up
 from src.firebase_service import is_configured, load_reviews, save_review
 from src.image_processing import (
     apply_processing,
@@ -19,10 +20,65 @@ from src.image_processing import (
 
 
 st.set_page_config(page_title="Sunnybrook Cardiac PACS", layout="wide")
+
+
+def render_login() -> None:
+    st.title("Sunnybrook Cardiac MRI PACS")
+    st.subheader("로그인")
+    st.caption("Firebase Authentication으로 로그인하세요.")
+
+    if not is_auth_configured():
+        st.error("Firebase Web 설정이 없습니다.")
+        st.code("FIREBASE_API_KEY=Firebase Console의 Web API 키")
+        st.info(".env.local에 Firebase Web 설정을 저장한 뒤 앱을 다시 실행하세요.")
+        st.stop()
+
+    login_tab, signup_tab = st.tabs(["로그인", "회원가입"])
+    with login_tab:
+        with st.form("login_form"):
+            email = st.text_input("이메일", key="login_email")
+            password = st.text_input("비밀번호", type="password", key="login_password")
+            submitted = st.form_submit_button("로그인", type="primary")
+        if submitted:
+            try:
+                st.session_state["auth_user"] = sign_in(email, password)
+                st.rerun()
+            except FirebaseAuthError as exc:
+                st.error(str(exc))
+
+    with signup_tab:
+        with st.form("signup_form"):
+            new_email = st.text_input("이메일", key="signup_email")
+            new_password = st.text_input("비밀번호(6자 이상)", type="password", key="signup_password")
+            confirm_password = st.text_input("비밀번호 확인", type="password")
+            submitted = st.form_submit_button("회원가입")
+        if submitted:
+            if new_password != confirm_password:
+                st.error("비밀번호가 서로 다릅니다.")
+            elif len(new_password) < 6:
+                st.error("비밀번호는 6자 이상이어야 합니다.")
+            else:
+                try:
+                    st.session_state["auth_user"] = sign_up(new_email, new_password)
+                    st.success("회원가입이 완료되었습니다.")
+                    st.rerun()
+                except FirebaseAuthError as exc:
+                    st.error(str(exc))
+
+
+if "auth_user" not in st.session_state:
+    render_login()
+    st.stop()
+
 st.title("Sunnybrook Cardiac MRI PACS")
 st.caption("교육용 cine MRI 조회·영상처리·AI segmentation 프로젝트")
 
 with st.sidebar:
+    auth_user = st.session_state["auth_user"]
+    st.caption(f"로그인: {auth_user.get('email', '사용자')}")
+    if st.button("로그아웃"):
+        st.session_state.pop("auth_user", None)
+        st.rerun()
     st.header("케이스 입력")
     uploaded_files = st.file_uploader(
         "DICOM 파일(여러 프레임 선택 가능)",
@@ -153,7 +209,7 @@ if ai_prediction is not None and reference_mask is not None:
 st.divider()
 st.subheader("검토 기록")
 case_id = metadata.get("study_uid") or metadata.get("patient_id") or metadata.get("filename", "unknown-case")
-reviewer = st.text_input("검토자 ID", value="student")
+reviewer = st.text_input("검토자 ID", value=st.session_state["auth_user"].get("email", "student"))
 note = st.text_area("검토 메모", placeholder="예: 좌심실 혈액풀 경계가 비교적 잘 검출됨")
 if st.button("검토 기록 저장"):
     review = {
@@ -161,6 +217,7 @@ if st.button("검토 기록 저장"):
         "filename": metadata.get("filename", ""),
         "frame": int(frame_index + 1),
         "reviewer": reviewer.strip() or "anonymous",
+        "user_id": st.session_state["auth_user"].get("localId", ""),
         "note": note.strip(),
         "ai_structure": ai_class[1] if ai_prediction is not None else "AI 미실행",
         "dice": float(score) if ai_prediction is not None and reference_mask is not None else None,
