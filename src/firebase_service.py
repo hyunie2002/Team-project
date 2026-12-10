@@ -11,7 +11,13 @@ except ModuleNotFoundError:  # Keep the viewer usable before optional env setup.
         return False
 
 
-load_dotenv()
+load_dotenv(".env.local")
+load_dotenv(".env")
+
+
+def _env(name: str, default: str = "") -> str:
+    """Read Python names and Vite-style names used in the course examples."""
+    return os.getenv(name) or os.getenv(f"VITE_{name}") or default
 
 def is_configured() -> bool:
     """Return whether server-side Firebase credentials are available."""
@@ -35,8 +41,8 @@ def _firestore_client():
         else:
             credential = credentials.Certificate(os.environ["FIREBASE_SERVICE_ACCOUNT_PATH"])
         options = {}
-        if os.getenv("FIREBASE_PROJECT_ID"):
-            options["projectId"] = os.environ["FIREBASE_PROJECT_ID"]
+        if _env("FIREBASE_PROJECT_ID"):
+            options["projectId"] = _env("FIREBASE_PROJECT_ID")
         firebase_admin.initialize_app(credential, options=options or None)
     return firestore.client()
 
