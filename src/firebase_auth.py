@@ -48,6 +48,7 @@ def _request(endpoint: str, email: str, password: str) -> dict[str, Any]:
         "INVALID_EMAIL": "이메일 형식을 확인하세요.",
         "WEAK_PASSWORD": "비밀번호는 6자 이상이어야 합니다.",
         "OPERATION_NOT_ALLOWED": "Firebase에서 이메일/비밀번호 로그인을 활성화하세요.",
+        "CONFIGURATION_NOT_FOUND": "Firebase Authentication 설정이 없습니다. 같은 프로젝트에서 Authentication을 시작하고 Email/Password를 활성화하세요.",
         "TOO_MANY_ATTEMPTS_TRY_LATER": "시도가 너무 많습니다. 잠시 후 다시 시도하세요.",
     }
     raise FirebaseAuthError(messages.get(error_code, f"Firebase 인증 오류: {error_code}"))
